@@ -32,6 +32,9 @@ import tempfile
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # run with -I, which leaves this folder off the path
+import claude_gate  # noqa: E402  the shared "is Claude available?" state (same file as thehasanproject's)
+
 H = lambda p: os.path.expanduser(p)
 KINDS = ["emote", "nickname", "meme", "phrase", "reference", "person", "event", "other"]
 LABEL = "Claude scheduled task (from chat lines)"   # same label as the routine's entries, so the site reads alike
@@ -79,14 +82,27 @@ def ask(terms, model, effort, timeout):
     args = [exe, "-p", "--model", model, "--effort", effort, "--output-format", "json", "--no-session-persistence",
             "--strict-mcp-config", "--disable-slash-commands", "--setting-sources", "", "--tools", "",
             "--system-prompt", SYSTEM, "--json-schema", json.dumps(SCHEMA)]
-    p = subprocess.run(args, input=text, capture_output=True, text=True, encoding="utf-8", env=env,
-                       cwd=tempfile.gettempdir(), timeout=timeout)
+    try:
+        p = subprocess.run(args, input=text, capture_output=True, text=True, encoding="utf-8", env=env,
+                           cwd=tempfile.gettempdir(), timeout=timeout)
+    except OSError as e:                           # the CLI is gone or can't start
+        claude_gate.unavailable("missing", f"claude could not start: {e}", "define_pending.py")
+        raise claude_gate.Unavailable(f"claude could not start: {e}")
     try:
         out = json.loads(p.stdout)
     except json.JSONDecodeError:
+        why = claude_gate.classify(p.stderr or p.stdout)
+        if why in ("usage limit", "logged out", "outage"):
+            claude_gate.unavailable(why, (p.stderr or p.stdout)[:300], "define_pending.py")
+            raise claude_gate.Unavailable(f"{why}: {(p.stderr or p.stdout).strip()[:200]}")
         raise RuntimeError(f"claude exited {p.returncode}: {(p.stderr or p.stdout)[:300]}")
     if out.get("is_error") or not isinstance(out.get("structured_output"), dict):
+        why = claude_gate.classify(out.get("result"), out.get("api_error_status")) if out.get("is_error") else None
+        if why in ("usage limit", "logged out", "outage"):
+            claude_gate.unavailable(why, str(out.get("result")), "define_pending.py")
+            raise claude_gate.Unavailable(f"{why}: {str(out.get('result'))[:200]}")
         raise RuntimeError(f"claude returned no answer: {str(out.get('result'))[:300]}")
+    claude_gate.available("define_pending.py")
     return out["structured_output"]["entries"]
 
 
@@ -134,7 +150,18 @@ def main():
         defs = json.load(open(a.definitions, encoding="utf-8"))
     except FileNotFoundError:
         defs = {"terms": {}}
-    entries = ask(pending, a.model, a.effort, a.timeout)
+    # Claude unavailable (out of usage, logged out, CLI missing; claude_gate.py): the terms stay "definition pending"
+    # on the site and are asked again at a later run. Not a failure of the job, so exit 0 (the watchdog then has
+    # nothing to restart).
+    why = claude_gate.blocked("define_pending.py")
+    if why:
+        print(f"define_pending: {len(pending)} pending; {why}")
+        return 0
+    try:
+        entries = ask(pending, a.model, a.effort, a.timeout)
+    except claude_gate.Unavailable as e:
+        print(f"define_pending: {len(pending)} pending; Claude unavailable ({e}); they stay pending, retried later")
+        return 0
     try:
         today = dt.datetime.now(ZoneInfo("America/New_York")).date().isoformat()
     except Exception:          # Windows Python has no tz database without the tzdata package; the PC runs on ET
