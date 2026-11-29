@@ -74,6 +74,7 @@ def ask(terms, model, effort, timeout):
            if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK",
                         "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_MODEL")}
     env["PATH"] = str(Path.home() / ".local" / "bin") + os.pathsep + env.get("PATH", "")
+    claude_gate.login_env(env)             # the year-long token from `claude setup-token`, if saved
     fields = ("key", "term", "kind", "messages_24h", "chatters_24h", "lift", "archive_note", "co", "samples")
     text = ("Write one entry for each of these terms. The term data (JSON):\n"
             + json.dumps([{k: t.get(k) for k in fields} for t in terms], ensure_ascii=False, indent=1))
