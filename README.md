@@ -18,6 +18,7 @@ socialscope commits**, where each prediction was first committed; the copies of 
 | `scripts/orl_aggregate.py`, `orl_deep.py`, `orl_crossflow.py` | OverRustle archive counts, deep passes and cross-chat flow. |
 | `scripts/glossary_count.py`, `scripts/ling.py` | Glossary counts and the shared text features (ling.py is a copy of socialscope's). |
 | `site/build_site_data.py`, `site/build_glossary.py` | Build the site's JSON and the hourly glossary. |
+| `site/build_transcripts.py` | Builds the Transcripts tab: Destiny's podcast transcripts as a SQLite file in 10 MB pieces, searched in the browser with [sql.js-httpvfs](https://github.com/phiresky/sql.js-httpvfs) (vendored under `site/public/vendor/`, Apache-2.0). Rebuilt by `ops/publish_site.sh` only when new input arrives. |
 | `site/public/` | The site's HTML, JS and CSS. |
 | `ops/publish_site.sh` | Builds the site and pushes it to `gh-pages`. Unit and queue files are kept privately. |
 | `data/` | Glossary term list (the site's tracked vocabulary), emote list, chat keep-terms. |

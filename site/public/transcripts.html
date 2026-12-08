@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Destiny Transcripts</title>
+<meta name="description" content="Search what was said on Destiny's podcast feed: machine transcripts of every episode, with speakers named by voice.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <h1>DGG chat, then and now</h1>
+    <p class="sub">Destiny.gg chat in numbers, and now what was said on stream: searchable transcripts of Destiny's podcast feed.</p>
+    <nav class="tabs" aria-label="Sections">
+      <a href="index.html#live">Live</a>
+      <a href="index.html#glossary">Glossary</a>
+      <a href="index.html#archive">Archive 2014-2020</a>
+      <a href="transcripts.html" aria-current="page">Transcripts</a>
+      <a href="index.html#about">About</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap tr">
+  <form id="f" class="tr-search card" role="search">
+    <label for="q" class="tr-lab">Search every episode</label>
+    <div class="tr-row">
+      <input id="q" name="q" type="search" placeholder='e.g. rent control, "two state solution", israel* OR gaza' autocomplete="off">
+      <select id="sp" name="sp" aria-label="Speaker"><option value="">Anyone</option></select>
+      <button type="submit">Search</button>
+    </div>
+    <p class="note" id="totals">Loading…</p>
+  </form>
+
+  <section id="v-results" hidden>
+    <p class="tr-meta" id="r-head" aria-live="polite"></p>
+    <ol class="tr-hits" id="r-list"></ol>
+    <button type="button" id="r-more" class="tr-more" hidden>More results</button>
+  </section>
+
+  <section id="v-ep" hidden>
+    <p><a href="transcripts.html" id="back">← All episodes</a></p>
+    <div class="card">
+      <h2 id="e-title"></h2>
+      <p class="note" id="e-meta"></p>
+      <audio id="e-audio" controls preload="none"></audio>
+      <p class="note">Tap a time to play from there. The audio is the podcast feed's own file. If it runs a little
+        ahead of or behind the text, an ad inserted by the podcast host has shifted it.</p>
+      <div class="tr-row">
+        <input id="e-find" type="search" placeholder="Find in this episode" autocomplete="off" aria-label="Find in this episode">
+        <span class="note" id="e-found" aria-live="polite"></span>
+      </div>
+    </div>
+    <ol class="tr-turns" id="e-turns"></ol>
+  </section>
+
+  <section id="v-list" hidden>
+    <div class="tr-row">
+      <input id="l-find" type="search" placeholder="Filter episodes by title" autocomplete="off" aria-label="Filter episodes by title">
+      <span class="note" id="l-count"></span>
+    </div>
+    <div class="tbox tr-list"><table class="tbl" id="l-tbl"><thead><tr><th>Date</th><th>Episode</th><th class="num">Length</th><th>Speakers</th></tr></thead><tbody></tbody></table></div>
+  </section>
+
+  <section class="prose note-block">
+    <h2>About these transcripts</h2>
+    <p>Every episode of Destiny's podcast feed (the edited stream segments published on destiny.gg and podcast apps)
+      was transcribed by machine with Whisper. Speakers are named by matching voices against reference clips; a turn
+      with no confident match is left unnamed. Expect some misheard words, missing punctuation, and turns that start
+      a few words early or late. Quote from the audio, not from the text alone.</p>
+    <p>Something wrong or harmful in a transcript? <a href="https://github.com/carrier3rd/dgg-chat-site/issues">Report it</a>.</p>
+  </section>
+</main>
+<script src="vendor/sql.js-httpvfs-0.8.12/index.js"></script>
+<script src="transcripts.js"></script>
+</body>
+</html>

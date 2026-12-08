@@ -12,10 +12,17 @@ rsync -a --delete --exclude data/ --exclude .git --exclude CNAME "$REPO/site/pub
 # tag changes only when the files do). Added Nov 5 2026 after a cached app.js hid the new top-chatters table.
 v=$(cat "$SITE/app.js" "$SITE/style.css" | sha1sum | cut -c1-8)
 sed -i "s#href=\"style.css\"#href=\"style.css?v=$v\"#; s#src=\"app.js\"#src=\"app.js?v=$v\"#" "$SITE/index.html"
+# Dec 8 2026: the Transcripts page gets the same treatment for its own script.
+t=$(cat "$SITE/transcripts.js" "$SITE/style.css" | sha1sum | cut -c1-8)
+sed -i "s#href=\"style.css\"#href=\"style.css?v=$v\"#; s#src=\"transcripts.js\"#src=\"transcripts.js?v=$t\"#" "$SITE/transcripts.html"
 mkdir -p "$SITE/data"
 rm -f "$SITE/data/botfinds.json"
 cp "$REPO/site/public/data/scorecard.json" "$SITE/data/"
 python3 -I "$REPO/site/build_site_data.py" --out "$SITE/data" --skip-archive
+# Dec 8 2026: Transcripts tab. Rebuilds only when a new analysis.db/episodes.json has been copied in (see the script);
+# a failure leaves the published transcripts as they were and never stops the rest of the site update.
+python3 -I "$REPO/site/build_transcripts.py" --out "$SITE/data/transcripts" --if-changed \
+  || echo "transcripts: build failed, published copy left as it was"
 cd "$SITE"
 git add -A
 if git diff --cached --quiet; then echo "site: no changes"; exit 0; fi
