@@ -27,5 +27,5 @@ socialscope commits**, where each prediction was first committed; the copies of 
 ## Ground rules
 
 Predictions are committed before the data they predict is read; results go in a separate file, misses included.
-No message text is published, and no one is labeled hostile or harassing by name. Archive chatters stay hashed.
+No one is labeled hostile or harassing by name. Archive chatters stay hashed.
 See `CLAUDE.md` for the full rules.
