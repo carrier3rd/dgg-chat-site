@@ -193,6 +193,30 @@ def build_archive(agg, out, emotes):
 
 # ---------------------------------------------------------------- live
 
+STATUS_STALE_MIN = 15  # Dec 21 2026 (regent A6): status.json older than this means the logger is not running
+
+
+def merge_spans(spans):
+    """Union of (start, end) spans, so a session also covered by status.json or session_open.json counts once."""
+    merged = []
+    for a, b in sorted(s for s in spans if s[1] > s[0]):
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def logger_live(st, now):
+    """True only if status.json says connected AND was written in the last STATUS_STALE_MIN minutes.
+    Before Dec 21 2026 a killed logger left "connected": true behind and the site showed it connected forever."""
+    try:
+        return bool(st.get("connected")) and \
+            now - dt.datetime.fromisoformat(st["updated"]) <= dt.timedelta(minutes=STATUS_STALE_MIN)
+    except Exception:
+        return False
+
+
 def build_live(live, status_path, out, emotes, terms, salt):
     days = sorted(m.group(1) for fn in os.listdir(live) if (m := DAYFILE.match(fn)))
     days = sorted(set(days))
@@ -209,11 +233,15 @@ def build_live(live, status_path, out, emotes, terms, salt):
     nick_of = {}  # hash -> latest nick seen with it
     mentions = collections.Counter()  # handle-shaped words in messages, for naming hashes logged before nicks
     emo7, term7, n7 = collections.Counter(), collections.Counter(), 0
+    dups_total = 0
     for d in days:
-        msgs = users = emote_only = 0
+        msgs = users = emote_only = dups = 0
         first_ts = None
         hist = collections.Counter()
         seen_u = set()
+        # Dec 21 2026 (regent A9): a logger restart re-logged the HISTORY backlog (86 exact duplicates on Nov 26).
+        # The raw log is never edited; repeats of (ts, u, text) are skipped here instead.
+        seen_keys = set()
         for suffix in (".jsonl.gz", ".jsonl"):
             p = os.path.join(live, d + suffix)
             if not os.path.exists(p):
@@ -225,6 +253,11 @@ def build_live(live, status_path, out, emotes, terms, salt):
                         r = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    key = (r.get("ts"), r.get("u"), r.get("text"))
+                    if key in seen_keys:
+                        dups += 1
+                        continue
+                    seen_keys.add(key)
                     if "bot" in (r.get("flags") or []):
                         continue
                     text = r.get("text") or ""
@@ -253,7 +286,8 @@ def build_live(live, status_path, out, emotes, terms, salt):
                         term7.update(toks & single)
                         term7.update(t for t, rx in multi.items() if rx.search(low))
         users = len(seen_u)
-        day_rows.append({"day": d, "messages": msgs, "chatters": users,
+        dups_total += dups
+        day_rows.append({"day": d, "messages": msgs, "chatters": users, "duplicates_skipped": dups,
                          "emote_only_share": round(emote_only / msgs, 4) if msgs else None,
                          "median_words": median_from_hist(hist) if msgs else None,
                          "partial": d == today, "_first": first_ts})
@@ -268,12 +302,19 @@ def build_live(live, status_path, out, emotes, terms, salt):
                 spans.append((dt.datetime.fromisoformat(s["start"]), dt.datetime.fromisoformat(s["end"])))
             except Exception:
                 pass
+    # A killed logger's connection (no sessions.jsonl line yet) is in session_open.json until the next start.
+    try:
+        o = json.load(open(os.path.join(live, "session_open.json")))
+        spans.append((dt.datetime.fromisoformat(o["start"]), dt.datetime.fromisoformat(o["last_alive"])))
+    except Exception:
+        pass
     try:
         st = json.load(open(status_path))
         if st.get("connected") and st.get("connected_since"):
             spans.append((dt.datetime.fromisoformat(st["connected_since"]), dt.datetime.fromisoformat(st["updated"])))
     except Exception:
         st = {}
+    spans = merge_spans(spans)
     for row in day_rows:
         d0 = dt.datetime.fromisoformat(row["day"] + "T00:00:00+00:00")
         d1 = d0 + dt.timedelta(days=1)
@@ -315,7 +356,8 @@ def build_live(live, status_path, out, emotes, terms, salt):
             break
     dump(out, "live_chatters.json", chatter_rows)
     return {"live_first_day": days[0] if days else None, "live_messages": sum(r["messages"] for r in day_rows),
-            "live_messages_7d": n7, "logger_connected": bool(st.get("connected")),
+            "live_messages_7d": n7, "logger_connected": logger_live(st, now),
+            "live_duplicates_skipped": dups_total,
             "chatters_named_7d": sum(1 for u in by_u if u in nick_of), "chatters_7d": len(by_u),
             "last_message": st.get("last_msg")}
 
