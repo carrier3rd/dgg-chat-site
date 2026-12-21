@@ -14,6 +14,9 @@ Files in --out:
   YYYY-MM-DD.jsonl         today's messages (plain text while the day is open)
   YYYY-MM-DD.jsonl.gz      finished days, compressed at rollover
   sessions.jsonl           one line per connection: start, end, reason  -> gaps are the time between sessions
+  session_open.json        the open connection: start + last_alive, rewritten every HEARTBEAT_S seconds. A process
+                           killed without running `finally` (TerminateProcess on Windows) leaves it behind; the next
+                           start turns it into a sessions.jsonl line ending at last_alive, reason "killed".
   daily_counts.json        per day: messages, and counts of other event types (JOIN, QUIT, MUTE, BAN, BROADCAST...)
   status.json              live status for the page in --status-dir
 
@@ -63,7 +66,68 @@ class Logger:
         self.session_msgs = 0
         self.last_msg_ms = None
         self.last_status = 0
+        self.last_heartbeat = 0
+        # Dec 21 2026 (regent A9): a restart re-logged the HISTORY backlog sent on connect, because `seen` started
+        # empty (86 exact duplicates on Nov 26). Seed it from the last lines already on disk, before compressing.
+        self._seed_seen()
+        self._close_orphan_session()
         self._compress_old_days()
+
+    def _seed_seen(self):
+        today = utc_day()
+        yday = utc_day((time.time() - 86400) * 1000)
+        keys = []
+        for d in (yday, today):
+            for suffix in (".jsonl.gz", ".jsonl"):
+                p = os.path.join(self.out, d + suffix)
+                if not os.path.exists(p):
+                    continue
+                op = gzip.open if suffix.endswith(".gz") else open
+                try:
+                    with op(p, "rt", encoding="utf-8", errors="replace") as f:
+                        for line in f:
+                            try:
+                                r = json.loads(line)
+                                keys.append((r["ts"], r.get("nick") or "", r.get("text", "")))
+                            except Exception:
+                                continue
+                            if len(keys) > 2 * self.seen.maxlen:
+                                del keys[:self.seen.maxlen]
+                except (OSError, EOFError):  # a gz member cut short by a kill still yields the lines before it
+                    pass
+        for k in keys[-self.seen.maxlen:]:
+            if k not in self.seen_set:
+                self.seen.append(k)
+                self.seen_set.add(k)
+
+    def _close_orphan_session(self):
+        # Dec 21 2026 (regent A6): a killed process never wrote its sessions.jsonl line, so its whole connection
+        # vanished from public Coverage. Recover it from the heartbeat file it left.
+        p = os.path.join(self.out, "session_open.json")
+        o = self._load_json(p, None)
+        if isinstance(o, dict) and o.get("start") and o.get("last_alive"):
+            self.session_log(o["start"], o["last_alive"], "killed")
+        self._remove_quietly(p)
+
+    @staticmethod
+    def _remove_quietly(path):
+        # Windows: os.remove raises PermissionError while a site build has the file open. Never let that crash the
+        # logger; a leftover session_open.json only adds a "killed" line that the build's span merge absorbs.
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            print(f"could not remove {path}: {e}", file=sys.stderr)
+
+    def heartbeat(self, force=False):
+        now = time.time()
+        if self.connected_since is None or (not force and now - self.last_heartbeat < HEARTBEAT_S):
+            return
+        self.last_heartbeat = now
+        self._atomic_json(os.path.join(self.out, "session_open.json"), {
+            "start": self.connected_since,
+            "last_alive": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")})
 
     @staticmethod
     def _load_json(path, default):
@@ -74,10 +138,20 @@ class Logger:
             return default
 
     def _atomic_json(self, path, obj):
+        # Dec 21 2026: on Windows os.replace raises PermissionError while another process (a site build, a second
+        # logger) has the target open. Nov 27 that error escaped into run(), dropped the connection, and every
+        # reconnect replayed HISTORY. Status files are not worth a connection: retry briefly, then skip this write.
         tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(obj, f)
-        os.replace(tmp, path)
+        for attempt in range(3):
+            try:
+                with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                    json.dump(obj, f)
+                os.replace(tmp, path)
+                return True
+            except PermissionError:
+                time.sleep(0.1)
+        print(f"skipped write of {path}: PermissionError", file=sys.stderr)
+        return False
 
     def _compress_old_days(self):
         today = utc_day()
@@ -107,7 +181,7 @@ class Logger:
         # "id" in a DGG MSG is the sender's account id, not a message id, so it can't be the dedup key.
         # A HISTORY replay repeats messages exactly, so (timestamp, nick, text) identifies a message.
         ts = j.get("timestamp") or int(time.time() * 1000)
-        key = (ts, j.get("nick"), j.get("data"))
+        key = (ts, j.get("nick") or "", j.get("data", ""))  # same form as stored, so _seed_seen keys match
         if key in self.seen_set:
             return
         if len(self.seen) == self.seen.maxlen:
@@ -187,7 +261,13 @@ class Logger:
         with open(os.path.join(self.out, "sessions.jsonl"), "a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps({"start": start, "end": end, "reason": reason}) + "\n")
 
+    def session_closed(self, start, end, reason):
+        self.session_log(start, end, reason)
+        p = os.path.join(self.out, "session_open.json")
+        self._remove_quietly(p)
 
+
+HEARTBEAT_S = 60  # session_open.json refresh; a kill loses at most this much Coverage
 IDLE_S = 300  # DGG chat is never quiet this long; quietest minutes logged so far still have a few messages
 
 
@@ -213,6 +293,7 @@ async def run(lg):
                 lg.connected_since = start
                 lg.session_msgs = 0
                 lg.status(force=True)
+                lg.heartbeat(force=True)
                 delay = 5
                 # Nov 11 2026: a connection opened Nov 10 06:01 EST went silent at 06:20 without ever closing, and
                 # `async for raw in ws` waited 13 hours (no pings to notice, see above). Now a connection with no
@@ -224,6 +305,7 @@ async def run(lg):
                         raise Stalled(f"no message for {IDLE_S} s") from None
                     lg.handle(raw if isinstance(raw, str) else raw.decode("utf-8", "replace"))
                     lg.status()
+                    lg.heartbeat()
         except asyncio.CancelledError:
             reason = "stopped"
             raise
@@ -232,7 +314,7 @@ async def run(lg):
         finally:
             end = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
             if lg.connected_since:
-                lg.session_log(lg.connected_since, end, reason)
+                lg.session_closed(lg.connected_since, end, reason)
             lg.connected_since = None
             lg.status(force=True)
         await asyncio.sleep(delay)
