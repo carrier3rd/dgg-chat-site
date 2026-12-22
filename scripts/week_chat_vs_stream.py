@@ -59,6 +59,7 @@ def load_chat(d):
     seen = set()
     out = []
     dups = 0
+    nicks = collections.Counter()
     for f in sorted(glob.glob(os.path.join(d, "*.jsonl*"))):
         op = gzip.open if f.endswith(".gz") else open
         with op(f, "rt", encoding="utf-8") as fh:
@@ -73,8 +74,60 @@ def load_chat(d):
                     continue
                 seen.add(k)
                 out.append((r["ts"] / 1000.0, r["u"], r["text"]))
+                nicks[(r.get("nick") or "").lower()] += 1
     out.sort()
-    return out, dups
+    return out, dups, nicks
+
+
+def hour_averages(times):
+    """Average messages per ET hour-of-day, each hour divided by the number of days that hour has data.
+    Fixed Dec 21 (O28 review): it divided every hour by the total day count, so hours missing on the last,
+    partial day (8 PM-midnight Dec 21) were undercounted by 1/8."""
+    hod = collections.Counter()
+    days = collections.defaultdict(set)
+    for t in times:
+        d = et(t)
+        hod[d.hour] += 1
+        days[d.hour].add(d.date())
+    return {h: round(hod[h] / len(days[h])) if days[h] else 0 for h in range(24)}
+
+
+# Chat handles named in transcripts or chat are not published in word lists (privacy rule: chatters only as hashes).
+# A word counts as a handle if a chatter with >= HANDLE_MIN_MSGS messages this week used it as a nick and it is not a
+# common word (in >= COMMON_DF of the podcast transcripts), or if it is in REVIEWER_HANDLES (flagged by the Dec 21
+# second reader). KEEP_NAMES are public figures that are also nicks here.
+HANDLE_MIN_MSGS = 20
+COMMON_DF = 0.02
+REVIEWER_HANDLES = {"mrmouton", "darius", "radiant", "prsek", "emmia", "aristortle", "clattering"}
+KEEP_NAMES = {"destiny"}
+
+
+def common_vocab(vdir, cache):
+    if cache and os.path.exists(cache):
+        return set(json.load(open(cache, encoding="utf-8")))
+    files = [f for f in glob.glob(os.path.join(vdir, "*.json"))]
+    df = collections.Counter()
+    for f in files:
+        try:
+            d = json.load(open(f, encoding="utf-8"))
+        except (ValueError, OSError):
+            continue
+        ws = set()
+        for seg in d.get("segments", []):
+            ws.update(toks(seg.get("text", "")))
+        df.update(ws)
+    voc = sorted(w for w, c in df.items() if c >= COMMON_DF * len(files))
+    if cache:
+        json.dump(voc, open(cache, "w", encoding="utf-8"))
+    return set(voc)
+
+
+def is_handle(w, nicks, common):
+    if w in KEEP_NAMES:
+        return False
+    if w in REVIEWER_HANDLES:
+        return True
+    return nicks.get(w, 0) >= HANDLE_MIN_MSGS and w not in common
 
 
 def uuid_start(hexid):
@@ -209,12 +262,21 @@ def main():
     ap.add_argument("--glossary")
     ap.add_argument("--emotes")
     ap.add_argument("--week-start", default="2026-12-14")
+    ap.add_argument("--vocab-dir", help="podcast transcripts, for the common-word list used by the handle filter")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     R = {}
 
-    chat, dups = load_chat(a.chat)
+    chat, dups, nicks = load_chat(a.chat)
+    common = common_vocab(a.vocab_dir, os.path.join(a.out, "common_vocab.json")) if a.vocab_dir else set()
+    R["handles_masked"] = 0
+
+    def mask(w):
+        if is_handle(w, nicks, common):
+            R["handles_masked"] += 1
+            return "[chatter handle]"
+        return w
     w0 = dt.datetime.fromisoformat(a.week_start).replace(tzinfo=EST).timestamp()
     chat = [c for c in chat if c[0] >= w0]
     R["messages"] = len(chat)
@@ -238,9 +300,7 @@ def main():
     # ---- Article 3: week ----
     by_day = collections.Counter(et(t).strftime("%a %m-%d") for t, _, _ in chat)
     R["by_day"] = sorted(by_day.items(), key=lambda kv: kv[0][4:])
-    hod = collections.Counter(et(t).hour for t, _, _ in chat)
-    ndays = len({et(t).date() for t, _, _ in chat})
-    R["by_hour_avg_per_day"] = {h: round(hod[h] / ndays) for h in range(24)}
+    R["by_hour_avg_per_day"] = hour_averages(t for t, _, _ in chat)
     users = collections.Counter(u for _, u, _ in chat)
     R["distinct_chatters"] = len(users)
     R["top_chatters_hashed"] = users.most_common(15)
@@ -252,6 +312,16 @@ def main():
     R["stream_vs_offstream"] = {"median_stream_min": statistics.median(in_s), "median_off_min": statistics.median(off_s),
                "stream_minutes": len(in_s), "off_minutes": len(off_s)}
     R["stream_vs_offstream"]["ratio"] = round(R["stream_vs_offstream"]["median_stream_min"] / max(R["stream_vs_offstream"]["median_off_min"], 1), 2)
+    # Hour-matched (O28 review): off-stream includes overnight, so compare within the same ET hour, 1 PM-midnight.
+    hm = {}
+    for h in range(13, 24):
+        on_ = [c for m in range(m_lo, m_hi + 1) for c in [per_min.get(m, 0)] if m in stream_min and et(m * 60).hour == h]
+        off_ = [c for m in range(m_lo, m_hi + 1) for c in [per_min.get(m, 0)] if m not in stream_min and et(m * 60).hour == h]
+        if on_ and off_:
+            hm[h] = {"on_median": statistics.median(on_), "off_median": statistics.median(off_),
+                     "on_minutes": len(on_), "off_minutes": len(off_),
+                     "ratio": round(statistics.median(on_) / max(statistics.median(off_), 1), 2)}
+    R["hour_matched"] = {"by_hour": hm, "median_ratio": statistics.median(v["ratio"] for v in hm.values())}
     busiest = max(per_min.items(), key=lambda kv: kv[1])
     R["busiest_minute"] = {"busiest_et": et(busiest[0] * 60).isoformat(timespec="minutes"), "msgs": busiest[1],
                "in_stream": busiest[0] in stream_min}
@@ -279,8 +349,9 @@ def main():
         wcount.update(set(content(list(tl))) - {e.lower() for e in raw & eset})
         msg_tok.append(tl)
     R["top_emotes"] = ecount.most_common(25)
-    R["top_glossary_terms"] = gcount.most_common(25)
-    R["top_words"] = wcount.most_common(40)
+    R["top_glossary_terms"] = [(w, c) for w, c in gcount.most_common(40) if not is_handle(w, nicks, common)][:25]
+    R["top_words"] = [(w, c) for w, c in wcount.most_common(80) if not is_handle(w, nicks, common)][:40]
+    R["top_words_handles_dropped"] = sum(1 for w, _ in wcount.most_common(80) if is_handle(w, nicks, common))
 
     # spikes: minute count vs median of the surrounding +-30 min
     spikes = []
@@ -304,7 +375,7 @@ def main():
                 said = [seg for seg in s["segs"] if rel - width <= seg["start"] <= rel + 15]
                 txt = " ".join(seg["text"].strip() for seg in said)
                 spk = collections.Counter(seg.get("speaker") for seg in said).most_common(2)
-                return s["name"], round(rel), txt[-600:], spk
+                return s["name"], round(rel), spk  # transcript text not stored (privacy: names in speech)
         return None
 
     R["spikes"] = []
@@ -361,6 +432,33 @@ def main():
     def chat_range(t0, t1):
         return bisect.bisect_left(chat_ts, t0), bisect.bisect_left(chat_ts, t1)
 
+    def wstats(tset, t0, t1, s, shifts):
+        """(hits, n) in the window and in each shifted window that stays inside the stream."""
+        i0, i1 = chat_range(t0, t1)
+        true = (sum(1 for i in range(i0, i1) if msg_tok[i] & tset), i1 - i0)
+        sh = []
+        for d in shifts:
+            a0, a1 = t0 + d, t1 + d
+            if a0 < s["start"] - corr or a1 > s["start"] + s["dur"] - corr:
+                continue
+            j0, j1 = chat_range(a0, a1)
+            if j1 > j0:
+                sh.append((sum(1 for i in range(j0, j1) if msg_tok[i] & tset), j1 - j0))
+        return true, sh
+
+    def lift_of(true, sh):
+        if not sh or not true[1]:
+            return None
+        m = statistics.mean(h / n for h, n in sh)
+        return (true[0] / true[1]) / m if m else None
+
+    import random
+    rng = random.Random(0)
+    emote_lc = {e.lower() for e in emotes}
+    FAR = (-10800, -9000, -7200, 7200, 9000, 10800)
+    agg = {"true_hits": 0, "true_n": 0, "sh_hits": 0, "sh_n": 0}
+    far_lifts, placebo_lifts, noemote_lifts = [], [], []
+
     seg_rows = []
     seg_docs = []
     for s, (bw, bspk) in zip(streams, per_stream_blocks):
@@ -386,20 +484,29 @@ def main():
         # chat window in wall time, chat moved by -corr to sit on the stream clock
         t0 = s["start"] + row["b0"] * BLOCK - corr
         t1 = s["start"] + min(row["b1"] * BLOCK, s["dur"]) - corr
-        i0, i1 = chat_range(t0, t1)
-        n = i1 - i0
-        hits = sum(1 for i in range(i0, i1) if msg_tok[i] & tset)
+        (hits, n), sh = wstats(tset, t0, t1, s, SHIFTS)
         share = hits / n if n else 0.0
-        shifted = []
-        for sh in SHIFTS:
-            a0, a1 = t0 + sh, t1 + sh
-            if a0 < s["start"] - corr or a1 > s["start"] + s["dur"] - corr:
-                continue
-            j0, j1 = chat_range(a0, a1)
-            if j1 > j0:
-                shifted.append(sum(1 for i in range(j0, j1) if msg_tok[i] & tset) / (j1 - j0))
-        msh = statistics.mean(shifted) if shifted else None
+        msh = statistics.mean(h / k for h, k in sh) if sh else None
         lift = (share / msh) if msh else None
+        if sh:
+            agg["true_hits"] += hits
+            agg["true_n"] += n
+            agg["sh_hits"] += sum(h for h, _ in sh) / len(sh)
+            agg["sh_n"] += sum(k for _, k in sh) / len(sh)
+        fl = lift_of(*wstats(tset, t0, t1, s, FAR))
+        if fl is not None:
+            far_lifts.append(fl)
+        other_row = rng.choice([r for r in seg_rows if r is not row])
+        osc = {w: c * math.log(NS / sdf[w]) for w, c in other_row["words"].items() if c >= 2}
+        pset = {w for w, _ in sorted(osc.items(), key=lambda kv: -kv[1])[:TOPK]}
+        pl = lift_of(*wstats(pset, t0, t1, s, SHIFTS))
+        if pl is not None:
+            placebo_lifts.append(pl)
+        ne = tset - emote_lc
+        if ne:
+            nl = lift_of(*wstats(ne, t0, t1, s, SHIFTS))
+            if nl is not None:
+                noemote_lifts.append(nl)
         # lag: per-minute top-term counts in speech vs share of chat messages, over segment +-10 min
         lag = None
         L0 = s["start"] + row["b0"] * BLOCK - 600
@@ -430,7 +537,7 @@ def main():
         other = row["spk"]["other"] / tot
         mins = (t1 - t0) / 60
         out_segs.append({"stream": s["name"], "start_et": et(t0 + corr).strftime("%m-%d %H:%M"),
-                         "minutes": round(mins, 1), "top_terms": top, "chat_msgs": n,
+                         "minutes": round(mins, 1), "top_terms": [mask(w) for w in top], "chat_msgs": n,
                          "msgs_per_min": round(n / mins, 1) if mins else 0, "share_on_topic": round(share, 4),
                          "shifted_mean": round(msh, 4) if msh is not None else None,
                          "lift": round(lift, 2) if lift is not None else None,
@@ -441,8 +548,23 @@ def main():
     lifts = [x["lift"] for x in out_segs if x["lift"] is not None]
     lags = [x["lag_min"] for x in out_segs if x["lag_min"] is not None]
     R["on_topic_share"] = {"segments": len(out_segs), "median_share": round(statistics.median(shares), 4)}
+    q = sorted(lifts)
     R["lift"] = {"with_lift": len(lifts), "frac_lift_gt1": round(sum(1 for x in lifts if x > 1) / len(lifts), 3),
-               "median_lift": round(statistics.median(lifts), 2)}
+                 "median_lift": round(statistics.median(lifts), 2), "p25": q[len(q) // 4], "p75": q[3 * len(q) // 4],
+                 "max": q[-1],
+                 "msg_weighted_true_share": round(agg["true_hits"] / agg["true_n"], 4),
+                 "msg_weighted_shifted_share": round(agg["sh_hits"] / agg["sh_n"], 4)}
+    R["lift"]["msg_weighted_lift"] = round(R["lift"]["msg_weighted_true_share"] / R["lift"]["msg_weighted_shifted_share"], 2)
+
+    def summ(xs):
+        return {"n": len(xs), "median": round(statistics.median(xs), 2),
+                "frac_gt1": round(sum(1 for x in xs if x > 1) / len(xs), 3)} if xs else None
+    R["lift_2_3h_baseline"] = summ(far_lifts)
+    R["lift_placebo_random_other_segment_terms"] = summ(placebo_lifts)
+    R["lift_without_emote_terms"] = summ(noemote_lifts)
+    mins_all = sorted(x["minutes"] for x in out_segs)
+    R["segment_minutes"] = {"min": mins_all[0], "max": mins_all[-1], "median": statistics.median(mins_all),
+                            "under_7": sum(1 for x in mins_all if x < 7)}
     R["lag"] = {"segments_with_lag": len(lags), "median_lag_min": statistics.median(lags) if lags else None,
                "lag_hist": sorted(collections.Counter(lags).items())}
     g = [x["msgs_per_min"] for x in out_segs if x["other_speaker_share"] > 0.30]
@@ -454,7 +576,10 @@ def main():
     json.dump(R, open(os.path.join(a.out, "results.json"), "w", encoding="utf-8"), indent=1, default=str)
     write_svg(per_min, streams, m_lo, m_hi, os.path.join(a.out, "week_volume.svg"))
     print(json.dumps({k: R[k] for k in ("messages", "dups_dropped", "zero_minutes", "stream_vs_offstream", "busiest_minute", "clock_all",
-                                         "clock_correction_s", "on_topic_share", "lift", "lag", "guest_vs_destiny")}, indent=1, default=str))
+                                         "clock_correction_s", "on_topic_share", "lift", "lag", "guest_vs_destiny",
+                                         "hour_matched", "lift_2_3h_baseline", "lift_placebo_random_other_segment_terms",
+                                         "lift_without_emote_terms", "segment_minutes", "handles_masked",
+                                         "top_words_handles_dropped", "by_hour_avg_per_day")}, indent=1, default=str))
 
 
 def write_svg(per_min, streams, m_lo, m_hi, path):
