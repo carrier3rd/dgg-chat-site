@@ -1,7 +1,6 @@
 """Week analysis of DGG chat and how chat lines up with what Destiny talks about on stream.
 
-Written for decree O28 (Dec 21 2026). Method fixed in advance in the private predictions file
-(dgg-chat-private/docs/2026-12-week-chat-vs-stream-predictions.md).
+Written for decree O28 (Dec 21 2026). Descriptive analysis (owner ruling Dec 21: no predictions file).
 
 Unit: chat messages (not chatters), per minute, Eastern time (EST, UTC-5, all of December).
 Chatters appear only as the hash `u`, counts only. No chat message text is written out.
@@ -132,7 +131,8 @@ def clock_check(stream, chat_idx_by_min):
         for (ts, grs) in cands:
             hit = grs & grams.keys()
             if hit:
-                g = next(iter(hit))
+                # Fixed Dec 21: next(iter(hit)) picked a random gram (str hash seed), so p25/p75 moved run to run.
+                g = min(hit, key=lambda x: grams[x])
                 speech = s0 + grams[g]
                 if abs(speech - ts) <= 300:
                     offsets.append((speech - ts, g))
@@ -249,11 +249,11 @@ def main():
 
     in_s = [per_min.get(m, 0) for m in range(m_lo, m_hi + 1) if m in stream_min]
     off_s = [per_min.get(m, 0) for m in range(m_lo, m_hi + 1) if m not in stream_min]
-    R["P1"] = {"median_stream_min": statistics.median(in_s), "median_off_min": statistics.median(off_s),
+    R["stream_vs_offstream"] = {"median_stream_min": statistics.median(in_s), "median_off_min": statistics.median(off_s),
                "stream_minutes": len(in_s), "off_minutes": len(off_s)}
-    R["P1"]["ratio"] = round(R["P1"]["median_stream_min"] / max(R["P1"]["median_off_min"], 1), 2)
+    R["stream_vs_offstream"]["ratio"] = round(R["stream_vs_offstream"]["median_stream_min"] / max(R["stream_vs_offstream"]["median_off_min"], 1), 2)
     busiest = max(per_min.items(), key=lambda kv: kv[1])
-    R["P2"] = {"busiest_et": et(busiest[0] * 60).isoformat(timespec="minutes"), "msgs": busiest[1],
+    R["busiest_minute"] = {"busiest_et": et(busiest[0] * 60).isoformat(timespec="minutes"), "msgs": busiest[1],
                "in_stream": busiest[0] in stream_min}
 
     # term and emote counts (messages containing each, case-sensitive for emotes)
@@ -336,7 +336,7 @@ def main():
         q = sorted(allofs)
         R["clock_all"].update({"median_s": round(statistics.median(q), 1), "p25": round(q[len(q) // 4], 1),
                                "p75": round(q[3 * len(q) // 4], 1)})
-    # P6 rule: correct only if |median| > 60 s. Positive offset = speech after chat.
+    # Correct the alignment only if |median| > 60 s. Positive offset = speech after chat.
     corr = 0.0
     if allofs and abs(statistics.median(allofs)) > 60:
         corr = statistics.median(allofs)
@@ -440,21 +440,21 @@ def main():
     shares = [x["share_on_topic"] for x in out_segs]
     lifts = [x["lift"] for x in out_segs if x["lift"] is not None]
     lags = [x["lag_min"] for x in out_segs if x["lag_min"] is not None]
-    R["P3"] = {"segments": len(out_segs), "median_share": round(statistics.median(shares), 4)}
-    R["P4"] = {"with_lift": len(lifts), "frac_lift_gt1": round(sum(1 for x in lifts if x > 1) / len(lifts), 3),
+    R["on_topic_share"] = {"segments": len(out_segs), "median_share": round(statistics.median(shares), 4)}
+    R["lift"] = {"with_lift": len(lifts), "frac_lift_gt1": round(sum(1 for x in lifts if x > 1) / len(lifts), 3),
                "median_lift": round(statistics.median(lifts), 2)}
-    R["P5"] = {"segments_with_lag": len(lags), "median_lag_min": statistics.median(lags) if lags else None,
+    R["lag"] = {"segments_with_lag": len(lags), "median_lag_min": statistics.median(lags) if lags else None,
                "lag_hist": sorted(collections.Counter(lags).items())}
     g = [x["msgs_per_min"] for x in out_segs if x["other_speaker_share"] > 0.30]
     d_ = [x["msgs_per_min"] for x in out_segs if x["other_speaker_share"] <= 0.30]
-    R["P7"] = {"guest_segments": len(g), "destiny_segments": len(d_),
+    R["guest_vs_destiny"] = {"guest_segments": len(g), "destiny_segments": len(d_),
                "guest_median_mpm": statistics.median(g) if g else None,
                "destiny_median_mpm": statistics.median(d_) if d_ else None}
 
     json.dump(R, open(os.path.join(a.out, "results.json"), "w", encoding="utf-8"), indent=1, default=str)
     write_svg(per_min, streams, m_lo, m_hi, os.path.join(a.out, "week_volume.svg"))
-    print(json.dumps({k: R[k] for k in ("messages", "dups_dropped", "zero_minutes", "P1", "P2", "clock_all",
-                                         "clock_correction_s", "P3", "P4", "P5", "P7")}, indent=1, default=str))
+    print(json.dumps({k: R[k] for k in ("messages", "dups_dropped", "zero_minutes", "stream_vs_offstream", "busiest_minute", "clock_all",
+                                         "clock_correction_s", "on_topic_share", "lift", "lag", "guest_vs_destiny")}, indent=1, default=str))
 
 
 def write_svg(per_min, streams, m_lo, m_hi, path):
