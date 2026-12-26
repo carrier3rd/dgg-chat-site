@@ -13,6 +13,7 @@ moderator, used to drop bots later). Nothing else from the user object is stored
 Files in --out:
   YYYY-MM-DD.jsonl         today's messages (plain text while the day is open)
   YYYY-MM-DD.jsonl.gz      finished days, compressed at rollover
+  YYYY-MM-DD.jsonl.gz.damaged-<epoch>  untouched copy of a .gz that no longer read cleanly when more was added to it
   sessions.jsonl           one line per connection: start, end, reason  -> gaps are the time between sessions
   session_open.json        the open connection: start + last_alive, rewritten every HEARTBEAT_S seconds. A process
                            killed without running `finally` (TerminateProcess on Windows) leaves it behind; the next
@@ -36,6 +37,7 @@ import shutil
 import signal
 import sys
 import time
+import zlib
 
 try:
     import websockets
@@ -93,7 +95,7 @@ class Logger:
                                 continue
                             if len(keys) > 2 * self.seen.maxlen:
                                 del keys[:self.seen.maxlen]
-                except (OSError, EOFError):  # a gz member cut short by a kill still yields the lines before it
+                except (OSError, EOFError, zlib.error):  # a gz member cut short by a kill still yields the lines before it
                     pass
         for k in keys[-self.seen.maxlen:]:
             if k not in self.seen_set:
@@ -156,18 +158,55 @@ class Logger:
     def _compress_old_days(self):
         today = utc_day()
         for fn in os.listdir(self.out):
-            if fn.endswith(".jsonl") and fn[:10] != today and fn[:4].isdigit():
+            # self.day: a HISTORY replay after midnight reopens yesterday's file, which must not be removed while open.
+            if fn.endswith(".jsonl") and fn[:10] not in (today, self.day) and fn[:4].isdigit():
                 src = os.path.join(self.out, fn)
-                with open(src, "rb") as a, gzip.open(src + ".gz", "ab") as b:
-                    shutil.copyfileobj(a, b)
-                os.remove(src)
+                try:
+                    self._compress(src)
+                except OSError as e:  # locked by a build (Windows), disk full: the .jsonl stays for the next pass
+                    print(f"could not compress {fn}: {type(e).__name__}", file=sys.stderr)
+                    self._remove_quietly(src + ".gz.tmp")
+
+    def _compress(self, src):
+        # Dec 25 2026: this appended to the .gz in place, so a kill midway left a cut member that broke both builds and
+        # the next start, and a locked .jsonl was appended again on every retry. Now the whole .gz is written beside
+        # the old one and swapped in, and a .jsonl whose lines are already in the .gz is only removed.
+        gz = src + ".gz"
+        old, damaged = self._read_gz(gz) if os.path.exists(gz) else (b"", False)
+        with open(src, "rb") as f:
+            data = f.read()
+        if damaged or not os.path.exists(gz) or not old.endswith(data):
+            if old and not old.endswith(b"\n"):
+                old += b"\n"
+            with open(gz + ".tmp", "wb") as f:
+                with gzip.GzipFile(filename="", fileobj=f, mode="wb") as b:
+                    b.write(old + data)
+                f.flush()
+                os.fsync(f.fileno())
+            if damaged:  # keep the bytes that could not be read
+                shutil.copyfile(gz, f"{gz}.damaged-{int(time.time())}")
+            os.replace(gz + ".tmp", gz)
+        os.remove(src)
+
+    @staticmethod
+    def _read_gz(path):
+        """(bytes, damaged): everything readable before the first damage."""
+        out = bytearray()
+        with open(path, "rb") as raw, gzip.GzipFile(fileobj=raw) as f:
+            try:
+                while chunk := f.read1(65536):
+                    out += chunk
+            except (gzip.BadGzipFile, EOFError, zlib.error):
+                return bytes(out), True
+        return bytes(out), False
 
     def _rollover(self, day):
         if self.fh:
             self.fh.close()
             self.fh = None
-        self.day = day
+        self.day = None  # stays None if the open fails, so the next message tries again
         self.fh = open(os.path.join(self.out, f"{day}.jsonl"), "a", buffering=1, encoding="utf-8", newline="\n")
+        self.day = day
         self._compress_old_days()
 
     def hash(self, nick):
@@ -184,10 +223,6 @@ class Logger:
         key = (ts, j.get("nick") or "", j.get("data", ""))  # same form as stored, so _seed_seen keys match
         if key in self.seen_set:
             return
-        if len(self.seen) == self.seen.maxlen:
-            self.seen_set.discard(self.seen[0])
-        self.seen.append(key)
-        self.seen_set.add(key)
         day = utc_day(ts)
         if day != self.day:
             self._rollover(day)
@@ -201,6 +236,11 @@ class Logger:
             "flags": sorted(set((j.get("roles") or []) + (j.get("features") or []))),
         }
         self.fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        # Dec 25 2026: marked seen only once written; before, a failed write made the HISTORY replay skip the message.
+        if len(self.seen) == self.seen.maxlen:
+            self.seen_set.discard(self.seen[0])
+        self.seen.append(key)
+        self.seen_set.add(key)
         self.count(day, "MSG")
         self.per_min[ts // 60000] += 1
         self.session_msgs += 1

@@ -27,6 +27,9 @@ import json
 import os
 import re
 import statistics
+import sys
+import time
+import zlib
 
 csv.field_size_limit(10**8)
 H = os.path.expanduser
@@ -74,8 +77,19 @@ def rows(path, delim=","):
 
 
 def dump(out, name, obj):
-    with open(os.path.join(out, name), "w") as f:
+    # Dec 25 2026: written in place before, so a kill mid-write left an empty meta.json that failed every later run.
+    path = os.path.join(out, name)
+    with open(path + ".tmp", "w") as f:
         json.dump(obj, f, separators=(",", ":"))
+    for attempt in range(5):
+        try:
+            os.replace(path + ".tmp", path)
+            return
+        except PermissionError:  # Windows: another process has the target open for a moment
+            if attempt == 4:
+                os.remove(path + ".tmp")
+                raise
+            time.sleep(0.2)
 
 
 def median_from_hist(hist):
@@ -226,6 +240,9 @@ def build_live(live, status_path, out, emotes, terms, salt):
     multi = {t: re.compile(r"\b" + re.escape(t) + r"\b") for t in terms if " " in t}
     now = dt.datetime.now(dt.timezone.utc)
     today = now.strftime("%Y-%m-%d")
+    if days:  # Dec 25 2026: a day with no file (logger down all day) gets a 0-message row instead of no row
+        d0, d1 = dt.date.fromisoformat(days[0]), dt.date.fromisoformat(max(days[-1], today))
+        days = [(d0 + dt.timedelta(days=i)).isoformat() for i in range((d1 - d0).days + 1)]
     cutoff7 = (now - dt.timedelta(days=7)).timestamp() * 1000
 
     day_rows, hours = [], collections.Counter()
@@ -247,44 +264,48 @@ def build_live(live, status_path, out, emotes, terms, salt):
             if not os.path.exists(p):
                 continue
             op = gzip.open if suffix.endswith(".gz") else open
-            with op(p, "rt", encoding="utf-8") as f:
-                for line in f:
-                    try:
-                        r = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    key = (r.get("ts"), r.get("u"), r.get("text"))
-                    if key in seen_keys:
-                        dups += 1
-                        continue
-                    seen_keys.add(key)
-                    if "bot" in (r.get("flags") or []):
-                        continue
-                    text = r.get("text") or ""
-                    words = text.split()
-                    msgs += 1
-                    first_ts = r["ts"] if first_ts is None else min(first_ts, r["ts"])
-                    seen_u.add(r.get("u"))
-                    if r.get("nick"):
-                        nick_of[r.get("u")] = r["nick"]
-                    mentions.update(NICKISH.findall(text))
-                    hist[min(len(words), 100)] += 1
-                    em = [w for w in words if w in emotes]
-                    if words and len(em) == len(words):
-                        emote_only += 1
-                    if r["ts"] >= cutoff7:
-                        n7 += 1
-                        hours[int(r["ts"] // 3600000) * 3600] += 1
-                        emo7.update(set(em))
-                        b = by_u[r.get("u")]
-                        b["m"] += 1
-                        b["w"] += len(words) - len(em)
-                        b["days"].add(d)
-                        b["em"].update(em)
-                        low = text.lower()
-                        toks = set(TOK.findall(low))
-                        term7.update(toks & single)
-                        term7.update(t for t, rx in multi.items() if rx.search(low))
+            try:
+                with op(p, "rt", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        try:
+                            r = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        key = (r.get("ts"), r.get("u"), r.get("text"))
+                        if key in seen_keys:
+                            dups += 1
+                            continue
+                        seen_keys.add(key)
+                        if "bot" in (r.get("flags") or []):
+                            continue
+                        text = r.get("text") or ""
+                        words = text.split()
+                        msgs += 1
+                        first_ts = r["ts"] if first_ts is None else min(first_ts, r["ts"])
+                        seen_u.add(r.get("u"))
+                        if r.get("nick"):
+                            nick_of[r.get("u")] = r["nick"]
+                        mentions.update(NICKISH.findall(text))
+                        hist[min(len(words), 100)] += 1
+                        em = [w for w in words if w in emotes]
+                        if words and len(em) == len(words):
+                            emote_only += 1
+                        if r["ts"] >= cutoff7:
+                            n7 += 1
+                            hours[int(r["ts"] // 3600000) * 3600] += 1
+                            emo7.update(set(em))
+                            b = by_u[r.get("u")]
+                            b["m"] += 1
+                            b["w"] += len(words) - len(em)
+                            b["days"].add(d)
+                            b["em"].update(em)
+                            low = text.lower()
+                            toks = set(TOK.findall(low))
+                            term7.update(toks & single)
+                            term7.update(t for t, rx in multi.items() if rx.search(low))
+            except (OSError, EOFError, zlib.error) as e:
+                # Dec 25 2026: one cut .gz killed every build. Keep the lines before the damage and say so.
+                print(f"damaged day file {d + suffix}: {type(e).__name__}", file=sys.stderr)
         users = len(seen_u)
         dups_total += dups
         day_rows.append({"day": d, "messages": msgs, "chatters": users, "duplicates_skipped": dups,
@@ -328,7 +349,8 @@ def build_live(live, status_path, out, emotes, terms, salt):
     start = int((now - dt.timedelta(days=7)).timestamp() // 3600) * 3600
     end = int(now.timestamp() // 3600) * 3600
     hour_rows = [{"hour": dt.datetime.fromtimestamp(h, dt.timezone.utc).isoformat(timespec="minutes"),
-                  "messages": hours.get(h, 0)} for h in range(start, end + 1, 3600)]
+                  "messages": hours.get(h, 0), "partial": h * 1000 < cutoff7 or h == end}
+                 for h in range(start, end + 1, 3600)]
     emote_rows = [{"emote": e, "messages": c, "share": round(c / n7, 4)} for e, c in emo7.most_common(20)] if n7 else []
     term_rows = [{"term": t, "messages": c, "per_10k": round(1e4 * c / n7, 1)}
                  for t, c in term7.most_common(25) if c >= 5] if n7 else []
@@ -350,7 +372,7 @@ def build_live(live, status_path, out, emotes, terms, salt):
         if u not in nick_of:
             continue
         chatter_rows.append({"nick": nick_of[u], "messages": b["m"], "share": round(b["m"] / n7, 4),
-                             "days": len(b["days"]), "words_per_msg": round(b["w"] / b["m"], 1),
+                             "days": min(len(b["days"]), 7), "words_per_msg": round(b["w"] / b["m"], 1),
                              "top_emote": b["em"].most_common(1)[0][0] if b["em"] else None})
         if len(chatter_rows) >= 100:
             break
@@ -380,7 +402,13 @@ def main():
     if not a.skip_archive or not os.path.exists(os.path.join(a.out, "archive_channels.json")):
         meta["archive_messages"], meta["archive_channels"] = build_archive(a.agg, a.out, emotes)
     else:
-        old = json.load(open(os.path.join(a.out, "meta.json"))) if os.path.exists(os.path.join(a.out, "meta.json")) else {}
+        try:
+            old = json.load(open(os.path.join(a.out, "meta.json")))
+        except (OSError, ValueError):
+            old = {}
+        if old.get("archive_messages") is None:  # lost with a broken meta.json; same sums as build_archive
+            chans = json.load(open(os.path.join(a.out, "archive_channels.json")))
+            old = {"archive_messages": sum(r["messages"] for r in chans), "archive_channels": len(chans)}
         meta["archive_messages"], meta["archive_channels"] = old.get("archive_messages"), old.get("archive_channels")
     salt = open(a.salt_file).read().strip().encode()
     meta.update(build_live(a.live, a.status, a.out, emotes, terms, salt))

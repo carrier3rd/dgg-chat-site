@@ -21,11 +21,14 @@ cp "$REPO/site/public/data/scorecard.json" "$SITE/data/"
 python3 -I "$REPO/site/build_site_data.py" --out "$SITE/data" --skip-archive
 # Dec 8 2026: Transcripts tab. Rebuilds only when a new analysis.db/episodes.json has been copied in (see the script);
 # a failure leaves the published transcripts as they were and never stops the rest of the site update.
+# Dec 25 2026: it does make the job exit 1 at the end; before, a broken transcripts build was reported as success.
+rc=0
 python3 -I "$REPO/site/build_transcripts.py" --out "$SITE/data/transcripts" --if-changed \
-  || echo "transcripts: build failed, published copy left as it was"
+  || { echo "transcripts: build failed, published copy left as it was"; rc=1; }
 cd "$SITE"
 git add -A
-if git diff --cached --quiet; then echo "site: no changes"; exit 0; fi
+if git diff --cached --quiet; then echo "site: no changes"; exit $rc; fi
 git commit -q -m "Data update $(date -u +%Y-%m-%dT%H:%MZ)"
 git push -q origin gh-pages
 echo "site: pushed $(date -u +%FT%TZ)"
+exit $rc

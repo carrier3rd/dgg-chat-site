@@ -163,6 +163,13 @@ class Progress:
         self.active_frac += frac
 
 
+class ShortDay(RuntimeError):
+    """The API stopped before the start of the day: not finished, tried again on the next run."""
+
+
+START_SLACK_S = 3600  # a complete day's oldest message is within this of 00:00 UTC (evening in the US, never quiet)
+
+
 def pull_day(day: str, out_dir: str, salt: bytes, pause: float, prog: "Progress" = None, idx: int = 0):
     final = os.path.join(out_dir, f"{day}.jsonl.gz")
     if os.path.exists(final):
@@ -219,15 +226,21 @@ def pull_day(day: str, out_dir: str, salt: bytes, pause: float, prog: "Progress"
                 t_last, frac_last = now, frac
                 prog.update(idx, state="running", msgs=n, frac=round(frac, 4))
             nxt = msgs[-1]["searchAfter"]
-            if nxt == search_after or len(msgs) < 100:
-                break
+            stuck = nxt == search_after
             search_after = nxt
+            if stuck or len(msgs) < 100:
+                break
             tmp = cursor_path + ".tmp"
             with open(tmp, "w") as cf:
                 json.dump({"search_after": search_after, "n": n, "pages": pages, "ties": ties, "size": size,
                            "frac": frac_last}, cf)
             os.replace(tmp, cursor_path)
             time.sleep(pause)
+    # Dec 25 2026: an empty or short page (an API hiccup) finished the day with a silent gap, and finished days are
+    # skipped forever. The .partial and .cursor stay, so the next run goes on from the last full page.
+    day_start = (day_end - dt.timedelta(days=1)).timestamp()
+    if n == 0 or float(search_after) / 1000 - day_start > START_SLACK_S:
+        raise ShortDay(f"{day}: pages ended early after {n} msgs")
     os.replace(partial, final)
     if os.path.exists(cursor_path):
         os.remove(cursor_path)
@@ -275,11 +288,16 @@ def main():
     status(f"start: {len(days)} days -> {args.out}")
     os.makedirs(args.progress_dir, exist_ok=True)
     prog = Progress(os.path.join(args.progress_dir, "progress.json"), days)
-    total = 0
+    total, short = 0, []
     for i, day in enumerate(days, 1):
         t0 = time.time()
         try:
             res = pull_day(day, args.out, salt, args.pause, prog, i - 1)
+        except ShortDay as e:
+            short.append(day)
+            status(f"{e}; left unfinished")
+            prog.update(i - 1, state="error")
+            continue
         except Exception as e:
             prog.note = f"stopped on {day}: {type(e).__name__}"
             prog.update(i - 1, state="error")
@@ -291,9 +309,11 @@ def main():
         total += n
         status(f"{day} done ({i}/{len(days)}): {n} msgs, {pages} pages, {ties} tie pages, "
                f"{(time.time() - t0) / 60:.1f} min; running total {total}")
-    prog.note = "finished"
+    prog.note = "finished" if not short else f"finished, {len(short)} days incomplete"
     prog._write()
-    status(f"finished: {total} msgs")
+    status(f"finished: {total} msgs" + (f"; incomplete, run again: {' '.join(short)}" if short else ""))
+    if short:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,8 @@ it appears with, up to two example lines, and a definition.
 
 Safeguards (definitions publish without human review, so these are automatic):
 - A word is never an entry if it matches a chatter's name: each candidate is hashed with the logger's salt and
-  dropped if the hash belongs to any chatter seen live or in the 2014-2020 DGG archive. No names are stored.
+  dropped if the hash belongs to any chatter seen live or in the 2014-2020 DGG archive. No names are stored; the
+  hashes of everyone ever seen live are kept in the state file ("name_hashes"), so nobody drops out of the filter.
 - Example lines are only lines that 3+ different chatters sent word for word (copypastas and common
   reactions), at most 120 characters, with no name, link, @, long number or blocked word.
 - Terms matching the slur blocklist never become entries.
@@ -35,8 +36,10 @@ import json
 import math
 import os
 import re
+import sys
 import urllib.error
 import urllib.request
+import zlib
 
 csv.field_size_limit(10**8)
 H = os.path.expanduser
@@ -77,24 +80,66 @@ def h16(salt, s):
     return hmac.new(salt, s.lower().encode(), hashlib.sha256).hexdigest()[:16]
 
 
-def read_live(live, since_ms):
-    days = sorted({m.group(1) for fn in os.listdir(live) if (m := DAYFILE.match(fn))})
-    for d in days:
-        end_ms = (dt.datetime.fromisoformat(d + "T00:00:00+00:00") + dt.timedelta(days=1)).timestamp() * 1000
-        if end_ms < since_ms:
-            continue
-        for suffix in (".jsonl.gz", ".jsonl"):
-            p = os.path.join(live, d + suffix)
-            if os.path.exists(p):
-                op = gzip.open if suffix.endswith(".gz") else open
-                with op(p, "rt", encoding="utf-8") as f:
+def live_days(live):
+    return sorted({m.group(1) for fn in os.listdir(live) if (m := DAYFILE.match(fn))})
+
+
+def day_start_ms(d):
+    return dt.datetime.fromisoformat(d + "T00:00:00+00:00").timestamp() * 1000
+
+
+def read_day(live, d, damaged=None):
+    """One day's messages, bots left out. Dec 25 2026: repeats of (ts, u, text) are skipped as in build_site_data.py
+    (regent A9), and a damaged file gives the lines before the damage instead of killing every build; the day is
+    added to `damaged`."""
+    seen_keys = set()
+    for suffix in (".jsonl.gz", ".jsonl"):
+        p = os.path.join(live, d + suffix)
+        if os.path.exists(p):
+            op = gzip.open if suffix.endswith(".gz") else open
+            try:
+                with op(p, "rt", encoding="utf-8", errors="replace") as f:
                     for line in f:
                         try:
                             r = json.loads(line)
                         except json.JSONDecodeError:
                             continue
-                        if r.get("ts", 0) >= since_ms and "bot" not in (r.get("flags") or []):
+                        key = (r.get("ts"), r.get("u"), r.get("text"))
+                        if key in seen_keys:
+                            continue
+                        seen_keys.add(key)
+                        if "bot" not in (r.get("flags") or []):
                             yield r
+            except (OSError, EOFError, zlib.error) as e:
+                print(f"damaged day file {d + suffix}: {type(e).__name__}", file=sys.stderr)
+                if damaged is not None:
+                    damaged.add(d)
+
+
+def read_live(live, since_ms):
+    for d in live_days(live):
+        if day_start_ms(d) + 86400e3 < since_ms:
+            continue
+        for r in read_day(live, d):
+            if r.get("ts", 0) >= since_ms:
+                yield r
+
+
+def older_names(live, state, before_ms):
+    """Name hashes from earlier runs plus every day file that began before before_ms and was not read for names yet.
+    Dec 25 2026: the filter knew only the last 30 days, so a chatter who left (or was banned) stopped being filtered.
+    The first run reads every older day; after that one day a day. A damaged day is tried again on the next run."""
+    names = set(state.get("name_hashes", []))
+    done = set(state.get("name_days", []))
+    for d in live_days(live):
+        if d in done or day_start_ms(d) >= before_ms:
+            continue
+        damaged = set()
+        names.update(r["u"] for r in read_day(live, d, damaged) if r.get("u"))
+        if not damaged:
+            done.add(d)
+    state["name_days"] = sorted(done)
+    return names
 
 
 def load_archive(agg):
@@ -202,8 +247,10 @@ def main():
     daily = collections.defaultdict(collections.Counter)
     day_n = collections.Counter()
     recent = []  # (ts, user, text, token set) for the last 7 days
+    live_names = older_names(H(a.live), state, t30)
     for r in read_live(H(a.live), t30):
-        names.add(r.get("u"))
+        if r.get("u"):
+            live_names.add(r["u"])
         text = r.get("text") or ""
         seq = TOK.findall(LINK.sub(" ", text).lower())
         toks = set(seq) | {w.lower() for w in text.split() if w in emotes}
@@ -224,6 +271,8 @@ def main():
             daily[d].update(toks)
         if r["ts"] >= t7d:
             recent.append((r["ts"], r.get("u"), text, toks))
+    names |= live_names
+    state["name_hashes"] = sorted(live_names)  # hashes only, never names; the state file is private
 
     def is_name(t):
         return any(h16(salt, part) in names for part in t.split(" "))
