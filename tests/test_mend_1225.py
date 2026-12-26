@@ -118,6 +118,15 @@ class Glossary(Tmp):
         self.assertTrue(all(re.fullmatch(r"[0-9a-f]{16}", h) for h in state["name_hashes"]))
         self.assertNotRegex(json.dumps({k: state[k] for k in ("name_hashes", "name_days")}).lower(), "zorblatt|talker")
 
+    def test_other_forms_of_a_name_are_filtered(self):  # review: the possessive and the plural got through
+        forms = ["zorblatt's", "zorblatts", "'zorblatt'", "zorblatt_", "_zorblatt's"]
+        self.put(f"live/{day(45)}.jsonl.gz", gzip.compress(jl([rec(noon_ms(day(45)), "Zorblatt", "hello")])))
+        self.put_today([r for w in forms + ["quibbly's"] for r in self.trend_recs(w)])
+        g = self.run_glossary()
+        self.assertIn("quibbly's", {e["term"] for e in g["entries"]})
+        self.assertNotIn("zorblatt", json.dumps(g).lower())
+        self.assertNotIn("zorblatt", self.get("pending.json").decode().lower())
+
     def test_recent_chatter_is_remembered_and_older_days_read_once(self):  # finding 3
         self.put(f"live/{day(45)}.jsonl", jl([rec(noon_ms(day(45)), "olda", "x")]))
         self.put(f"live/{day(5)}.jsonl", jl([rec(noon_ms(day(5)), "newb", "x")]))
@@ -181,6 +190,13 @@ class Damaged(Tmp):  # finding 1
         kept = [fn for fn in os.listdir(self.live) if ".damaged-" in fn]
         self.assertEqual([self.get("live/" + fn) for fn in kept], [bad])
         self.assertFalse(B.DAYFILE.match(kept[0]))
+
+    def test_lines_already_in_the_gz_are_not_written_again(self):  # review
+        d, recs = day(3), many(day(3))
+        self.put(f"live/{d}.jsonl.gz", gzip.compress(jl(recs[:100])))
+        self.put(f"live/{d}.jsonl", jl(recs))
+        self.logger()
+        self.assertEqual(gzip.decompress(self.get(f"live/{d}.jsonl.gz")), jl(recs))
 
     def test_failed_compress_leaves_the_gz_alone(self):
         first, second = many(day(1), 20), many(day(1), 40)[20:]

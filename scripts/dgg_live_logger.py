@@ -178,6 +178,8 @@ class Logger:
         if damaged or not os.path.exists(gz) or not old.endswith(data):
             if old and not old.endswith(b"\n"):
                 old += b"\n"
+            have = set(old.splitlines())   # an earlier try may have brought part of this file over already
+            data = b"".join(x for x in data.splitlines(keepends=True) if x.rstrip(b"\r\n") not in have)
             with open(gz + ".tmp", "wb") as f:
                 with gzip.GzipFile(filename="", fileobj=f, mode="wb") as b:
                     b.write(old + data)

@@ -274,8 +274,14 @@ def main():
     names |= live_names
     state["name_hashes"] = sorted(live_names)  # hashes only, never names; the state file is private
 
+    def forms(w):  # the word, its pieces round apostrophes, each without edge underscores and a plural s: handle's, handles
+        out = {w}
+        for p in w.split("'"):
+            out |= {p, p.strip("_")}
+        return {x for f in out for x in (f, f[:-1] if f.endswith("s") else f, f[:-2] if f.endswith("es") else f) if x}
+
     def is_name(t):
-        return any(h16(salt, part) in names for part in t.split(" "))
+        return any(h16(salt, f) in names for part in t.split(" ") for f in forms(part))
 
     def archive_rate(t):
         return arch_base.get(t, 0.0)
@@ -351,7 +357,7 @@ def main():
             if len(us) < 3 or len(norm) > 120 or URLISH.search(norm) or LONGNUM.search(norm) or BLOCK.search(norm):
                 continue
             words = TOK.findall(norm.lower())
-            if any(h16(salt, w) in names for w in words if w not in emotes_low):
+            if any(is_name(w) for w in words if w not in emotes_low):
                 continue
             adds = set(norm.lower().split()) - set(t.split(" "))
             good.append((len(us), bool(adds), norm))
@@ -364,8 +370,8 @@ def main():
         out = []
         for _, _, text, toks in reversed(recent):
             if t in toks and not URLISH.search(text):
-                s = " ".join("[user]" if (TOK.fullmatch(w.lower()) and h16(salt, w.lower()) in names and
-                                          w.lower() not in emotes_low) else w for w in text.split())
+                s = " ".join("[user]" if any(is_name(x) for x in TOK.findall(w.lower()) if x not in emotes_low)
+                             else w for w in text.split())
                 out.append(s[:200])
                 if len(out) >= k:
                     break
