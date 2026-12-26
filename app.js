@@ -129,11 +129,11 @@
     const every = Math.max(1, Math.ceil(rows.length / Math.floor((w - m.l) / 46)));
     rows.forEach((r, i) => {
       const x = m.l + i * bw, gap = Math.min(bw * 0.25, 6), v = r[valKey];
-      el("rect", { x: x + gap / 2, y: Y(v), width: Math.max(1, Math.min(32, bw - gap)), height: Math.max(0, Y(0) - Y(v)), rx: bw > 6 ? 2 : 0, fill: "var(--s2)" }, s);
+      el("rect", { x: x + gap / 2, y: Y(v), width: Math.max(1, Math.min(32, bw - gap)), height: Math.max(0, Y(0) - Y(v)), rx: bw > 6 ? 2 : 0, fill: "var(--s2)", opacity: r.partial ? 0.45 : 1 }, s);
       const lab = labelFmt(r[labelKey]);
       if (sparse ? lab : i % every === 0) text(s, x + Math.min(32, bw - gap) / 2 + gap / 2, H - 6, labelFmt(r[labelKey]), { "text-anchor": sparse ? "start" : "middle" });
       const hit = el("rect", { x, y: 0, width: bw, height: H, fill: "transparent" }, s);
-      hit.addEventListener("pointermove", (ev) => showTip(ev, [tipFmt ? tipFmt(r[labelKey]) : labelFmt(r[labelKey]), fmt(v, true)]));
+      hit.addEventListener("pointermove", (ev) => showTip(ev, [tipFmt ? tipFmt(r[labelKey]) : labelFmt(r[labelKey]), fmt(v, true) + (r.partial ? " (partial hour)" : "")]));
       hit.addEventListener("pointerleave", hideTip);
     });
   }
@@ -240,6 +240,14 @@
     renderGlossary();
   }));
 
+  // Dec 25 2026: a dead publish job left the last "connected" on the page for good, so the age is checked here too.
+  function loggerStatus(meta, now) {
+    const gen = meta.generated ? new Date(meta.generated) : null;
+    const when = gen ? gen.toLocaleString() : "—";
+    if (gen && now - gen > 45 * 60000) return { on: false, text: `Data is stale since ${when} · normally refreshes every 15 min` };
+    return { on: !!meta.logger_connected, text: `Logger ${meta.logger_connected ? "connected" : "offline"} at last update · updated ${when} · refreshes every 15 min` };
+  }
+
   // ---------- static fills (tables and tiles)
   function fillStatic() {
     renderGlossary();
@@ -250,13 +258,13 @@
       $("#t-msgs").textContent = nf.format(today.messages);
       $("#t-msgs-lab").textContent = `Messages on ${today.day} (UTC)${today.partial ? ", so far" : ""}`;
       $("#t-users").textContent = nf.format(today.chatters);
-      $("#t-emote").textContent = pct(100 * today.emote_only_share, 0);
+      $("#t-emote").textContent = pct(today.emote_only_share == null ? null : 100 * today.emote_only_share, 0);
     }
     $("#t-7d").textContent = meta.live_messages_7d == null ? "—" : nf.format(meta.live_messages_7d);
     const st = $("#live-status"); st.replaceChildren();
-    const dot = document.createElement("span"); dot.className = "dot" + (meta.logger_connected ? " on" : "");
-    const gen = meta.generated ? new Date(meta.generated) : null;
-    st.append(dot, document.createTextNode(`Logger ${meta.logger_connected ? "connected" : "offline"} at last update · updated ${gen ? gen.toLocaleString() : "—"} · refreshes every 15 min`));
+    const ls = loggerStatus(meta, Date.now());
+    const dot = document.createElement("span"); dot.className = "dot" + (ls.on ? " on" : "");
+    st.append(dot, document.createTextNode(ls.text));
     fillTable("#tb-days", days.slice().reverse(), [["day"], ["messages", "num"], ["chatters", "num"],
       [(r) => r.emote_only_share == null ? null : 100 * r.emote_only_share, "pct"], ["median_words", "num"],
       [(r) => r.connected_minutes == null ? "" : (r.connected_minutes / 60).toFixed(1) + " h", "txt"]]);
